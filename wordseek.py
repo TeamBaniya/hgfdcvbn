@@ -9,9 +9,8 @@ api_id = 20138139
 api_hash = "ff813495ed17a07723000a9751f4c3ee"
 
 GAME_BOT_USERNAME = "WordSeekBot"
-WORDGUESSER_USERNAME = "WordGuesser"
 
-GUESS_DELAY = 0.4
+GUESS_DELAY = 1.0
 AUTO_LOOP = True
 
 WORD_FILES = {
@@ -25,20 +24,12 @@ START_WORDS = {
     5: "polar",
     6: "planet"
 }
-
-# WordGuesser fixed topics
-TOPICS = {
-    4: 11274131,
-    5: 1,
-    6: 11274166
-}
 # ---------------------------------------
 
 client = TelegramClient("userbot_solver", api_id, api_hash)
 
 # key = (chat_id, topic_id_or_none)
 games = {}
-chat_username_cache = {}
 
 
 # ---------------- FILE HELPERS ----------------
@@ -201,31 +192,27 @@ def extract_last_hint(raw_text, expected_length):
     return None
 
 
-async def get_chat_username(chat_id):
-    if chat_id in chat_username_cache:
-        return chat_username_cache[chat_id]
-
-    try:
-        entity = await client.get_entity(chat_id)
-        username = getattr(entity, "username", None)
-        chat_username_cache[chat_id] = username
-        return username
-    except Exception:
-        chat_username_cache[chat_id] = None
+def extract_guessed_word_from_hint(raw_text, expected_length):
+    """
+    Bot usually hint ke saath guess word bhejta hai.
+    Us word ko nikalne ki koshish karo jo length match kare.
+    """
+    if not raw_text:
         return None
 
+    words = re.findall(r"[A-Za-z]+", raw_text)
+    candidates = [w.lower() for w in words if len(w) == expected_length]
 
-async def normalize_context(chat_id, topic_id, length=None):
-    """
-    If chat is WordGuesser and length is known, force fixed topic.
-    Otherwise keep original topic.
-    """
-    username = await get_chat_username(chat_id)
+    if not candidates:
+        return None
 
-    if username and username.lower() == WORDGUESSER_USERNAME.lower():
-        if length in TOPICS:
-            return TOPICS[length]
-    return topic_id
+    ignore = {"word", "guess", "guessed", "letter", "mode", "correct"}
+    candidates = [w for w in candidates if w not in ignore]
+
+    if not candidates:
+        return None
+
+    return candidates[0]
 
 
 # ---------------- SEND MESSAGE ----------------
@@ -261,15 +248,9 @@ async def restart_game(chat_id, topic_id, length=None, delay=4):
         if target_length not in (4, 5, 6):
             return
 
-        actual_topic = await normalize_context(chat_id, topic_id, target_length)
-        if actual_topic != topic_id:
-            new_game = get_game(chat_id, actual_topic)
-            new_game["enabled"] = True
-            new_game["word_length"] = target_length
-
-        ok = await send_guess(chat_id, actual_topic, f"/new{target_length}@WordSeekBot")
+        ok = await send_guess(chat_id, topic_id, f"/new{target_length}@WordSeekBot")
         if ok:
-            print(f"[RESTART] chat={chat_id} topic={actual_topic} /new{target_length}")
+            print(f"[RESTART] chat={chat_id} topic={topic_id} /new{target_length}")
 
     finally:
         await asyncio.sleep(1)
@@ -370,8 +351,6 @@ async def outgoing_handler(event):
     if length not in (4, 5, 6):
         return
 
-    topic_id = await normalize_context(chat_id, topic_id, length)
-
     game = get_game(chat_id, topic_id)
     game["word_length"] = length
     game["enabled"] = True
@@ -391,20 +370,14 @@ async def game_listener(event):
     raw = event.raw_text or ""
     text = raw.lower()
 
-    original_chat_id = event.chat_id
-    original_topic_id = get_topic_id(event)
+    chat_id = event.chat_id
+    topic_id = get_topic_id(event)
     msg_length = detect_length_from_text(raw)
-
-    # If length is visible, map to that fixed topic in WordGuesser
-    mapped_topic_id = await normalize_context(original_chat_id, original_topic_id, msg_length)
-    chat_id = original_chat_id
-    topic_id = mapped_topic_id
 
     game = get_game(chat_id, topic_id)
 
     print(
-        f"[BOT] raw_chat={original_chat_id} raw_topic={original_topic_id} "
-        f"-> use_topic={topic_id} | {raw}"
+        f"[BOT] chat={chat_id} topic={topic_id} | {raw}"
     )
 
     # Ignore everything until YOU start with /newX
@@ -552,6 +525,16 @@ async def game_listener(event):
         if not hint:
             return
 
+        # Filter out hints from other players' guesses
+        hint_word = extract_guessed_word_from_hint(raw, word_length)
+
+        if hint_word and hint_word != game["last_guess"]:
+            print(
+                f"[IGNORE HINT] other player's guess='{hint_word}' "
+                f"our last='{game['last_guess']}' | chat={chat_id} topic={topic_id}"
+            )
+            return
+
         update_constraints(game, game["last_guess"], hint)
 
         if hint == "🟩" * word_length:
@@ -577,17 +560,21 @@ async def game_listener(event):
         guess = best_guess(game["possible"])
 
         if not guess:
-            print(f"[STOP] no possible words | chat={chat_id} topic={topic_id}")
+            # Constraints ke hisaab se kuch nahi mila. /end mat bhejo.
+            print(
+                f"[STOP] no possible words (not sending /end) | "
+                f"chat={chat_id} topic={topic_id}"
+            )
 
             length = game["word_length"]
+            last = game["last_guess"]
             reset_solver_state(game, clear_used=True)
+            if last:
+                game["used_words"].add(last)
             game["waiting_for_end_word"] = True
             game["word_length"] = length
             game["enabled"] = True
-
-            if AUTO_LOOP:
-                await asyncio.sleep(1)
-                await send_guess(chat_id, topic_id, "/end@WordSeekBot")
+            game["game_active"] = False
             return
 
         game["used_words"].add(guess)

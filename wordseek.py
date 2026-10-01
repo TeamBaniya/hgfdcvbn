@@ -21,7 +21,7 @@ WORD_FILES = {
 
 START_WORDS = {
     4: "game",
-    5: "polar",
+    5: "stone",
     6: "planet"
 }
 # ---------------------------------------
